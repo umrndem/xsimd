@@ -76,10 +76,37 @@ jobs:
             }
             & $exe --first=1 "--last=$lo" --no-colors=1 --no-breaks=1 --duration=1 > prefix-first-failure.log 2>&1
           }
+      - name: Compare upstream on the same machine
+        if: always()
+        continue-on-error: true
+        run: |
+          git fetch --depth=1 https://github.com/xtensor-stack/xsimd.git 4ed4186e6a402ae5908918a4ad29415be7866664
+          mkdir _baseline
+          git archive FETCH_HEAD | tar -x -C _baseline
+          cmake -S _baseline -B _baseline_build -DBUILD_TESTS=ON -DCMAKE_BUILD_TYPE=Release -DDOWNLOAD_DOCTEST=ON -G Ninja
+          cmake --build _baseline_build --target test_xsimd --parallel 2
+          ./_baseline_build/test/test_xsimd --no-colors=1 > baseline-full.log 2>&1
+      - name: Isolate double-batch subcases
+        if: always()
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          $ErrorActionPreference = 'Continue'
+          $env:PATH = "$env:CLANG_RUNTIME_DIR;$env:PATH"
+          $exe = Join-Path $PWD '_build/test/test_xsimd.exe'
+          $subs = @('stream_dump', 'register_conversion', 'load_store', 'constructors', 'static_builders', 'access_operator', 'first element', 'get', 'arithmetic', 'incr decr', 'computed_assignment', 'comparison', 'logical', 'min_max', 'fused_operations', 'abs', 'avg', 'horizontal_operations', 'boolean_conversions')
+          foreach ($sub in $subs) {
+            $result = & $exe --first=24 --last=24 "--subcase=$sub" --no-colors=1 --no-breaks=1 2>&1
+            $code = $LASTEXITCODE
+            "SUBCASE $sub EXIT $code" | Tee-Object -FilePath subcase-trace.log -Append
+            $result | Out-File subcase-trace.log -Append
+          }
+          exit 0
       - name: Collect reproduction files
         if: always()
         run: |
           mkdir -p artifacts
+          if [ -f _baseline_build/test/test_xsimd.exe ]; then cp _baseline_build/test/test_xsimd.exe artifacts/baseline-test_xsimd.exe; fi
           shopt -s nullglob
           for file in _build/test/test_xsimd.exe _build/CMakeCache.txt compiler.txt *.log /clang64/bin/libc++.dll /clang64/bin/libunwind.dll /clang64/bin/libwinpthread-1.dll; do
             if [ -f "$file" ]; then cp "$file" artifacts/; fi
