@@ -1,0 +1,95 @@
+name: Diagnose MSYS2 CLANG64
+
+on:
+  push:
+    branches: [debug/clang64-1468-dec10]
+
+permissions:
+  contents: read
+
+jobs:
+  reproduce:
+    runs-on: windows-2022
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: CLANG64
+          update: true
+          path-type: minimal
+          pacboy: >-
+            cc:p
+            cmake:p
+            ninja:p
+      - uses: actions/checkout@v6
+      - name: Configure matching release build
+        run: |
+          clang++ --version | tee compiler.txt
+          clang++ -### -march=native -E -x c++ /dev/null 2>> compiler.txt
+          echo "CLANG_RUNTIME_DIR=$(cygpath -w /clang64/bin)" >> "$GITHUB_ENV"
+          cmake -B _build -DBUILD_TESTS=ON -DBUILD_BENCHMARK=ON -DBUILD_EXAMPLES=ON -DCMAKE_BUILD_TYPE=Release -DDOWNLOAD_DOCTEST=ON -G Ninja
+      - name: Build
+        run: cmake --build _build --parallel 2
+      - name: Run original full suite
+        id: full
+        continue-on-error: true
+        run: ./_build/test/test_xsimd --no-colors=1 > full.log 2>&1
+      - name: Isolate failing test
+        if: steps.full.outcome == 'failure'
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          $ErrorActionPreference = 'Continue'
+          $env:PATH = "$env:CLANG_RUNTIME_DIR;$env:PATH"
+          $exe = Join-Path $PWD '_build/test/test_xsimd.exe'
+          $countOutput = & $exe --count --no-colors=1 2>&1
+          $countExit = $LASTEXITCODE
+          $countOutput | Out-File case-count.log
+          if ($countExit -ne 0) { throw "Enumeration failed with $countExit" }
+          $match = [regex]::Match(($countOutput -join "`n"), 'test cases passing the current filters:\s*(\d+)')
+          if (!$match.Success) { throw 'Could not read test case count' }
+          $count = [int]$match.Groups[1].Value
+          $failed = $false
+          for ($i = 1; $i -le $count; $i++) {
+            "CASE $i" | Tee-Object -FilePath case-trace.log -Append
+            $result = & $exe "--first=$i" "--last=$i" --no-colors=1 --no-breaks=1 --duration=1 2>&1
+            $code = $LASTEXITCODE
+            $result | Out-File case-trace.log -Append
+            if ($code -ne 0) {
+              "FAILED CASE $i EXIT $code" | Tee-Object -FilePath case-trace.log -Append
+              $failed = $true
+              break
+            }
+          }
+          if (!$failed) {
+            $lo = 1
+            $hi = $count
+            while ($lo -lt $hi) {
+              $mid = [int][math]::Floor(($lo + $hi) / 2)
+              & $exe --first=1 "--last=$mid" --no-colors=1 --no-breaks=1 > prefix-last.log 2>&1
+              $code = $LASTEXITCODE
+              "PREFIX $mid EXIT $code" | Tee-Object -FilePath prefix-trace.log -Append
+              if ($code -ne 0) { $hi = $mid } else { $lo = $mid + 1 }
+            }
+            & $exe --first=1 "--last=$lo" --no-colors=1 --no-breaks=1 --duration=1 > prefix-first-failure.log 2>&1
+          }
+      - name: Collect reproduction files
+        if: always()
+        run: |
+          mkdir -p artifacts
+          shopt -s nullglob
+          for file in _build/test/test_xsimd.exe _build/CMakeCache.txt compiler.txt *.log /clang64/bin/libc++.dll /clang64/bin/libunwind.dll /clang64/bin/libwinpthread-1.dll; do
+            if [ -f "$file" ]; then cp "$file" artifacts/; fi
+          done
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: clang64-repro
+          path: artifacts
+          retention-days: 3
+      - name: Preserve original test result
+        if: steps.full.outcome == 'failure'
+        run: exit 1
