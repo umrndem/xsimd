@@ -76,13 +76,16 @@ jobs:
             }
             & $exe --first=1 "--last=$lo" --no-colors=1 --no-breaks=1 --duration=1 > prefix-first-failure.log 2>&1
           }
+      - uses: actions/checkout@v6
+        if: always()
+        with:
+          repository: xtensor-stack/xsimd
+          ref: 4ed4186e6a402ae5908918a4ad29415be7866664
+          path: _baseline
       - name: Compare upstream on the same machine
         if: always()
         continue-on-error: true
         run: |
-          git fetch --depth=1 https://github.com/xtensor-stack/xsimd.git 4ed4186e6a402ae5908918a4ad29415be7866664
-          mkdir _baseline
-          git archive FETCH_HEAD | tar -x -C _baseline
           cmake -S _baseline -B _baseline_build -DBUILD_TESTS=ON -DCMAKE_BUILD_TYPE=Release -DDOWNLOAD_DOCTEST=ON -G Ninja
           cmake --build _baseline_build --target test_xsimd --parallel 2
           ./_baseline_build/test/test_xsimd --no-colors=1 > baseline-full.log 2>&1
