@@ -44,16 +44,18 @@ jobs:
           ref: 4ed4186e6a402ae5908918a4ad29415be7866664
           path: _baseline
       - name: Record compiler and source identities
+        continue-on-error: true
         run: |
-          git rev-parse HEAD
-          git -C _baseline rev-parse HEAD
-          git diff --stat 8bf56f370f1d0e2788294d094c6030ff8f0422d4 -- . ':!.github/workflows'
+          echo "CLANG_RUNTIME_DIR=$(cygpath -w /clang64/bin)" >> "$GITHUB_ENV"
+          "/c/Program Files/Git/bin/git.exe" rev-parse HEAD
+          "/c/Program Files/Git/bin/git.exe" -C _baseline rev-parse HEAD
+          "/c/Program Files/Git/bin/git.exe" diff --stat 8bf56f370f1d0e2788294d094c6030ff8f0422d4 -- . ':!.github/workflows'
           clang++ --version | tee compiler.txt
           clang++ -### -march=native -E -x c++ /dev/null 2>&1 | tee -a compiler.txt
           clang++ -dM -march=native -E -x c++ /dev/null | grep -E '__AVX|__SSE|__FMA|__BMI' | tee -a compiler.txt
-          echo "CLANG_RUNTIME_DIR=$(cygpath -w /clang64/bin)" >> "$GITHUB_ENV"
       - name: Build PR release with original CI options
         id: build_pr
+        if: always()
         continue-on-error: true
         run: |
           cmake -B _build -DBUILD_TESTS=ON -DBUILD_BENCHMARK=ON -DBUILD_EXAMPLES=ON -DCMAKE_BUILD_TYPE=Release -DDOWNLOAD_DOCTEST=ON -G Ninja
