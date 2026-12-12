@@ -53,6 +53,44 @@ jobs:
           clang++ --version | tee compiler.txt
           clang++ -### -march=native -E -x c++ /dev/null 2>&1 | tee -a compiler.txt
           clang++ -dM -march=native -E -x c++ /dev/null | grep -E '__AVX|__SSE|__FMA|__BMI' | tee -a compiler.txt
+      - name: Compile paired standalone probes before full builds
+        id: compile_probes
+        if: always()
+        continue-on-error: true
+        run: |
+          mkdir -p _build _baseline_build
+          set +e
+          clang++ -std=c++17 -O3 -DNDEBUG -march=native -Iinclude .github/workflows/diagnostics/reduce-double.cpp -o _build/reduce-double.exe
+          pr_exit=$?
+          clang++ -std=c++17 -O3 -DNDEBUG -march=native -I_baseline/include .github/workflows/diagnostics/reduce-double.cpp -o _baseline_build/reduce-double.exe
+          baseline_exit=$?
+          echo "PROBE COMPILE pr=$pr_exit baseline=$baseline_exit"
+          exit $((pr_exit || baseline_exit))
+      - name: Print paired standalone lane probes immediately
+        id: early_probes
+        if: always()
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          $ErrorActionPreference = 'Continue'
+          $env:PATH = "$env:CLANG_RUNTIME_DIR;$env:PATH"
+          $failed = $false
+          foreach ($source in @(@{Name='pr';Path='_build/reduce-double.exe'}, @{Name='baseline';Path='_baseline_build/reduce-double.exe'})) {
+            if (!(Test-Path $source.Path)) {
+              Write-Host "MISSING PROBE $($source.Name)"
+              $failed = $true
+              continue
+            }
+            $exe = Join-Path $PWD $source.Path
+            & $exe 1.7976931348623157e308 *> "$($source.Name)-probe-early.log"
+            $code = $LASTEXITCODE
+            Write-Host "PROBE EXIT $($source.Name) $code"
+            Get-Content "$($source.Name)-probe-early.log" | ForEach-Object { Write-Host $_ }
+            $failed = $failed -or ($code -ne 0)
+          }
+          if ($failed) { exit 1 }
+          exit 0
       - name: Build PR release with original CI options
         id: build_pr
         if: always()
@@ -61,7 +99,6 @@ jobs:
           cmake -B _build -DBUILD_TESTS=ON -DBUILD_BENCHMARK=ON -DBUILD_EXAMPLES=ON -DCMAKE_BUILD_TYPE=Release -DDOWNLOAD_DOCTEST=ON -G Ninja
           cmake --build _build --parallel 2
           grep -E 'CMAKE_CXX_FLAGS(_RELEASE)?:|TARGET_ARCH:' _build/CMakeCache.txt
-          clang++ -std=c++17 -O3 -DNDEBUG -march=native -Iinclude .github/workflows/diagnostics/reduce-double.cpp -o _build/reduce-double.exe
       - name: Build upstream release on the same runner
         id: build_baseline
         if: always()
@@ -70,7 +107,6 @@ jobs:
           cmake -S _baseline -B _baseline_build -DBUILD_TESTS=ON -DBUILD_BENCHMARK=ON -DBUILD_EXAMPLES=ON -DCMAKE_BUILD_TYPE=Release -DDOWNLOAD_DOCTEST=ON -G Ninja
           cmake --build _baseline_build --parallel 2
           grep -E 'CMAKE_CXX_FLAGS(_RELEASE)?:|TARGET_ARCH:' _baseline_build/CMakeCache.txt
-          clang++ -std=c++17 -O3 -DNDEBUG -march=native -I_baseline/include .github/workflows/diagnostics/reduce-double.cpp -o _baseline_build/reduce-double.exe
       - name: Print paired full suites, focused subcases, lane probes and failure traces
         id: diagnostics
         if: always()
@@ -94,5 +130,5 @@ jobs:
           path: artifacts
           retention-days: 3
       - name: Preserve build or test failure
-        if: steps.build_pr.outcome == 'failure' || steps.build_baseline.outcome == 'failure' || steps.diagnostics.outcome == 'failure'
+        if: steps.compile_probes.outcome == 'failure' || steps.early_probes.outcome == 'failure' || steps.build_pr.outcome == 'failure' || steps.build_baseline.outcome == 'failure' || steps.diagnostics.outcome == 'failure'
         run: exit 1
