@@ -9,12 +9,23 @@ permissions:
 
 jobs:
   reproduce:
-    runs-on: windows-2022
-    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        image: [windows-2022, windows-2025]
+    runs-on: ${{ matrix.image }}
+    timeout-minutes: 20
     defaults:
       run:
         shell: msys2 {0}
     steps:
+      - name: Record actual runner CPU
+        shell: pwsh
+        run: |
+          Get-CimInstance Win32_Processor | Format-List Name,Manufacturer,Description,NumberOfCores,NumberOfLogicalProcessors,AddressWidth
+          Write-Host "PROCESSOR_IDENTIFIER=$env:PROCESSOR_IDENTIFIER"
+          Write-Host "RUNNER_OS=$env:RUNNER_OS RUNNER_ARCH=$env:RUNNER_ARCH"
       - uses: msys2/setup-msys2@v2
         with:
           msystem: CLANG64
@@ -25,101 +36,61 @@ jobs:
             cmake:p
             ninja:p
       - uses: actions/checkout@v6
-      - name: Configure matching release build
-        run: |
-          clang++ --version | tee compiler.txt
-          clang++ -### -march=native -E -x c++ /dev/null 2>> compiler.txt
-          echo "CLANG_RUNTIME_DIR=$(cygpath -w /clang64/bin)" >> "$GITHUB_ENV"
-          cmake -B _build -DBUILD_TESTS=ON -DBUILD_BENCHMARK=ON -DBUILD_EXAMPLES=ON -DCMAKE_BUILD_TYPE=Release -DDOWNLOAD_DOCTEST=ON -G Ninja
-      - name: Build
-        run: cmake --build _build --parallel 2
-      - name: Run original full suite
-        id: full
-        continue-on-error: true
-        run: ./_build/test/test_xsimd --no-colors=1 > full.log 2>&1
-      - name: Isolate failing test
-        if: steps.full.outcome == 'failure'
-        shell: pwsh
-        run: |
-          $PSNativeCommandUseErrorActionPreference = $false
-          $ErrorActionPreference = 'Continue'
-          $env:PATH = "$env:CLANG_RUNTIME_DIR;$env:PATH"
-          $exe = Join-Path $PWD '_build/test/test_xsimd.exe'
-          $countOutput = & $exe --count --no-colors=1 2>&1
-          $countExit = $LASTEXITCODE
-          $countOutput | Out-File case-count.log
-          if ($countExit -ne 0) { throw "Enumeration failed with $countExit" }
-          $match = [regex]::Match(($countOutput -join "`n"), 'test cases passing the current filters:\s*(\d+)')
-          if (!$match.Success) { throw 'Could not read test case count' }
-          $count = [int]$match.Groups[1].Value
-          $failed = $false
-          for ($i = 1; $i -le $count; $i++) {
-            "CASE $i" | Tee-Object -FilePath case-trace.log -Append
-            $result = & $exe "--first=$i" "--last=$i" --no-colors=1 --no-breaks=1 --duration=1 2>&1
-            $code = $LASTEXITCODE
-            $result | Out-File case-trace.log -Append
-            if ($code -ne 0) {
-              "FAILED CASE $i EXIT $code" | Tee-Object -FilePath case-trace.log -Append
-              $failed = $true
-              break
-            }
-          }
-          if (!$failed) {
-            $lo = 1
-            $hi = $count
-            while ($lo -lt $hi) {
-              $mid = [int][math]::Floor(($lo + $hi) / 2)
-              & $exe --first=1 "--last=$mid" --no-colors=1 --no-breaks=1 > prefix-last.log 2>&1
-              $code = $LASTEXITCODE
-              "PREFIX $mid EXIT $code" | Tee-Object -FilePath prefix-trace.log -Append
-              if ($code -ne 0) { $hi = $mid } else { $lo = $mid + 1 }
-            }
-            & $exe --first=1 "--last=$lo" --no-colors=1 --no-breaks=1 --duration=1 > prefix-first-failure.log 2>&1
-          }
+        with:
+          fetch-depth: 0
       - uses: actions/checkout@v6
-        if: always()
         with:
           repository: xtensor-stack/xsimd
           ref: 4ed4186e6a402ae5908918a4ad29415be7866664
           path: _baseline
-      - name: Compare upstream on the same machine
+      - name: Record compiler and source identities
+        run: |
+          git rev-parse HEAD
+          git -C _baseline rev-parse HEAD
+          git diff --stat 8bf56f370f1d0e2788294d094c6030ff8f0422d4 -- . ':!.github/workflows'
+          clang++ --version | tee compiler.txt
+          clang++ -### -march=native -E -x c++ /dev/null 2>&1 | tee -a compiler.txt
+          clang++ -dM -march=native -E -x c++ /dev/null | grep -E '__AVX|__SSE|__FMA|__BMI' | tee -a compiler.txt
+          echo "CLANG_RUNTIME_DIR=$(cygpath -w /clang64/bin)" >> "$GITHUB_ENV"
+      - name: Build PR release with original CI options
+        id: build_pr
+        continue-on-error: true
+        run: |
+          cmake -B _build -DBUILD_TESTS=ON -DBUILD_BENCHMARK=ON -DBUILD_EXAMPLES=ON -DCMAKE_BUILD_TYPE=Release -DDOWNLOAD_DOCTEST=ON -G Ninja
+          cmake --build _build --parallel 2
+          grep -E 'CMAKE_CXX_FLAGS(_RELEASE)?:|TARGET_ARCH:' _build/CMakeCache.txt
+          clang++ -std=c++17 -O3 -DNDEBUG -march=native -Iinclude .github/workflows/diagnostics/reduce-double.cpp -o _build/reduce-double.exe
+      - name: Build upstream release on the same runner
+        id: build_baseline
         if: always()
         continue-on-error: true
         run: |
-          cmake -S _baseline -B _baseline_build -DBUILD_TESTS=ON -DCMAKE_BUILD_TYPE=Release -DDOWNLOAD_DOCTEST=ON -G Ninja
-          cmake --build _baseline_build --target test_xsimd --parallel 2
-          ./_baseline_build/test/test_xsimd --no-colors=1 > baseline-full.log 2>&1
-      - name: Isolate double-batch subcases
+          cmake -S _baseline -B _baseline_build -DBUILD_TESTS=ON -DBUILD_BENCHMARK=ON -DBUILD_EXAMPLES=ON -DCMAKE_BUILD_TYPE=Release -DDOWNLOAD_DOCTEST=ON -G Ninja
+          cmake --build _baseline_build --parallel 2
+          grep -E 'CMAKE_CXX_FLAGS(_RELEASE)?:|TARGET_ARCH:' _baseline_build/CMakeCache.txt
+          clang++ -std=c++17 -O3 -DNDEBUG -march=native -I_baseline/include .github/workflows/diagnostics/reduce-double.cpp -o _baseline_build/reduce-double.exe
+      - name: Print paired full suites, focused subcases, lane probes and failure traces
+        id: diagnostics
         if: always()
+        continue-on-error: true
         shell: pwsh
-        run: |
-          $PSNativeCommandUseErrorActionPreference = $false
-          $ErrorActionPreference = 'Continue'
-          $env:PATH = "$env:CLANG_RUNTIME_DIR;$env:PATH"
-          $exe = Join-Path $PWD '_build/test/test_xsimd.exe'
-          $subs = @('stream_dump', 'register_conversion', 'load_store', 'constructors', 'static_builders', 'access_operator', 'first element', 'get', 'arithmetic', 'incr decr', 'computed_assignment', 'comparison', 'logical', 'min_max', 'fused_operations', 'abs', 'avg', 'horizontal_operations', 'boolean_conversions')
-          foreach ($sub in $subs) {
-            $result = & $exe --first=24 --last=24 "--subcase=$sub" --no-colors=1 --no-breaks=1 2>&1
-            $code = $LASTEXITCODE
-            "SUBCASE $sub EXIT $code" | Tee-Object -FilePath subcase-trace.log -Append
-            $result | Out-File subcase-trace.log -Append
-          }
-          exit 0
+        run: ./.github/workflows/diagnostics/diagnose-clang64.ps1
       - name: Collect reproduction files
         if: always()
         run: |
           mkdir -p artifacts
           if [ -f _baseline_build/test/test_xsimd.exe ]; then cp _baseline_build/test/test_xsimd.exe artifacts/baseline-test_xsimd.exe; fi
+          if [ -f _build/test/test_xsimd.exe ]; then cp _build/test/test_xsimd.exe artifacts/pr-test_xsimd.exe; fi
           shopt -s nullglob
-          for file in _build/test/test_xsimd.exe _build/CMakeCache.txt compiler.txt *.log /clang64/bin/libc++.dll /clang64/bin/libunwind.dll /clang64/bin/libwinpthread-1.dll; do
+          for file in compiler.txt *.log /clang64/bin/libc++.dll /clang64/bin/libunwind.dll /clang64/bin/libwinpthread-1.dll; do
             if [ -f "$file" ]; then cp "$file" artifacts/; fi
           done
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: clang64-repro
+          name: clang64-repro-${{ matrix.image }}
           path: artifacts
           retention-days: 3
-      - name: Preserve original test result
-        if: steps.full.outcome == 'failure'
+      - name: Preserve build or test failure
+        if: steps.build_pr.outcome == 'failure' || steps.build_baseline.outcome == 'failure' || steps.diagnostics.outcome == 'failure'
         run: exit 1
